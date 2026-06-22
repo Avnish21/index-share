@@ -1,0 +1,1163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>IndexShare — how GLM-5.2 makes 1M-token context cheap</title>
+<meta name="description" content="An interactive walkthrough: dense attention's L-squared wall, how sparse attention fixes it, why the indexer stays quadratic, and how IndexShare (arXiv:2603.12201) fixes that for GLM-5.2 — plus its improved MTP layer." />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300;0,9..144,400;0,9..144,500;0,9..144,600;0,9..144,700;1,9..144,400;1,9..144,500&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+<style>
+  :root{
+    --bg:#F4EEE3;          /* warm paper */
+    --bg-2:#EBE3D4;        /* recessed / tracks */
+    --surface:#FCFAF4;     /* lifted card */
+    --surface-2:#F1EADB;   /* inset within cards */
+    --line:#DDD2BF;
+    --line-soft:#E7DFCF;
+    --ink:#2C2823;         /* espresso text */
+    --muted:#6E665A;
+    --faint:#A0978799;
+    --faint-s:#A09787;
+    --amber:#BD6A0E;       /* indexer COMPUTING — costs FLOPs */
+    --amber-deep:#9E5708;
+    --amber-soft:rgba(189,106,14,.12);
+    --teal:#0C8A78;        /* indices REUSED — free */
+    --teal-deep:#0A6D60;
+    --teal-soft:rgba(12,138,120,.12);
+    --violet:#6A4FCB;      /* MTP draft */
+    --violet-soft:rgba(106,79,203,.12);
+    --green:#2C9A57;       /* accepted */
+    --red:#C0423C;         /* rejected */
+    --r:14px;
+    --maxw:1080px;
+    --shadow:0 18px 44px -30px rgba(70,52,20,.45);
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;
+    background:
+      radial-gradient(1100px 620px at 82% -10%, rgba(189,106,14,.06), transparent 60%),
+      radial-gradient(950px 640px at 6% 8%, rgba(12,138,120,.05), transparent 55%),
+      var(--bg);
+    color:var(--ink);
+    font-family:"Inter",system-ui,sans-serif;
+    line-height:1.6;
+    -webkit-font-smoothing:antialiased;
+    overflow-x:hidden;
+  }
+  .wrap{max-width:var(--maxw);margin:0 auto;padding:0 22px}
+  h1,h2,h3,h4{font-family:"Fraunces",Georgia,serif;font-optical-sizing:auto;font-weight:500;letter-spacing:-.005em;line-height:1.12;margin:0}
+  .mono{font-family:"IBM Plex Mono",monospace}
+  a{color:var(--teal-deep)}
+  .eyebrow{font-family:"IBM Plex Mono",monospace;font-size:12px;letter-spacing:.2em;text-transform:uppercase;color:var(--faint-s);display:inline-flex;align-items:center;gap:10px}
+  .eyebrow::before{content:"";width:26px;height:1px;background:var(--line)}
+
+  /* ===================== HERO ===================== */
+  header.hero{position:relative;padding:60px 0 26px}
+  .topbar{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:50px;flex-wrap:wrap}
+  .brandmark{display:flex;align-items:center;gap:11px;font-family:"IBM Plex Mono",monospace;font-size:13px;color:var(--muted);letter-spacing:.04em}
+  .brand-dot{width:9px;height:9px;border-radius:50%;background:var(--amber);box-shadow:0 0 0 4px var(--amber-soft)}
+  .topbar .pill{font-family:"IBM Plex Mono",monospace;font-size:11.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--faint-s);border:1px solid var(--line);padding:5px 11px;border-radius:999px;background:var(--surface)}
+
+  .hero-grid{display:grid;grid-template-columns:1.05fr .95fr;gap:46px;align-items:center}
+  h1.title{font-size:clamp(34px,5.2vw,58px);font-weight:400;letter-spacing:-.01em}
+  h1.title .a{color:var(--amber)}
+  h1.title .t{color:var(--teal)}
+  .lede{color:var(--muted);font-size:clamp(16px,2.1vw,19px);max-width:32ch;margin:22px 0 0}
+  .hero-stats{display:flex;gap:26px;margin-top:32px;flex-wrap:wrap}
+  .stat .n{font-family:"Fraunces";font-weight:600;font-size:30px;letter-spacing:-.02em}
+  .stat .l{font-family:"IBM Plex Mono";font-size:11px;letter-spacing:.06em;color:var(--faint-s);text-transform:uppercase;margin-top:3px;max-width:18ch}
+  .stat.amber .n{color:var(--amber)} .stat.teal .n{color:var(--teal)}
+
+  .stack-card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:20px 20px 16px;box-shadow:var(--shadow)}
+  .stack-card .cap{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}
+  .stack-card .cap span{font-family:"IBM Plex Mono";font-size:11px;letter-spacing:.1em;color:var(--faint-s);text-transform:uppercase}
+  .hstack{display:flex;flex-direction:column;gap:7px}
+  .hrow{display:flex;align-items:center;gap:10px}
+  .hrow .idx{width:30px;height:18px;border-radius:5px;flex:0 0 auto;border:1px solid var(--line);background:var(--bg-2);display:flex;align-items:center;justify-content:center;font-family:"IBM Plex Mono";font-size:9px;color:var(--faint-s);transition:.25s}
+  .hrow .bar{flex:1;height:18px;border-radius:5px;background:var(--surface-2);position:relative;overflow:hidden;border:1px solid var(--line-soft)}
+  .hrow .bar .fill{position:absolute;inset:0;opacity:0;transition:opacity .3s}
+  .hrow.full .idx{border-color:var(--amber);color:var(--amber);background:var(--amber-soft)}
+  .hrow.full .bar .fill{background:linear-gradient(90deg,rgba(189,106,14,.26),rgba(189,106,14,.04));opacity:1}
+  .hrow.share .idx{border-color:var(--teal);color:var(--teal);background:var(--teal-soft)}
+  .hrow.share .bar .fill{background:linear-gradient(90deg,rgba(12,138,120,.20),rgba(12,138,120,.02));opacity:1}
+  .hrow .tag{font-family:"IBM Plex Mono";font-size:9.5px;width:62px;text-align:right;color:var(--faint-s);flex:0 0 auto}
+  .hrow.full .tag{color:var(--amber)} .hrow.share .tag{color:var(--teal)}
+  .stack-legend{display:flex;gap:18px;margin-top:14px;flex-wrap:wrap}
+  .lg{display:flex;align-items:center;gap:7px;font-family:"IBM Plex Mono";font-size:10.5px;color:var(--muted)}
+  .lg i{width:11px;height:11px;border-radius:3px;display:inline-block}
+  .lg .ia{background:var(--amber)} .lg .it{background:var(--teal)}
+
+  /* ===================== SECTIONS ===================== */
+  section{padding:60px 0;border-top:1px solid var(--line-soft)}
+  .sec-head{max-width:64ch;margin-bottom:32px}
+  .sec-head h2{font-size:clamp(26px,3.6vw,40px);margin-top:14px}
+  .sec-head p{color:var(--muted);font-size:17px;margin:16px 0 0}
+  .wall-tag{display:inline-flex;align-items:center;gap:8px;font-family:"IBM Plex Mono";font-size:11px;letter-spacing:.08em;text-transform:uppercase;padding:5px 11px;border-radius:999px;margin-top:14px}
+  .wall-tag.down{background:var(--teal-soft);color:var(--teal-deep);border:1px solid var(--teal)}
+  .wall-tag.up{background:var(--amber-soft);color:var(--amber-deep);border:1px solid var(--amber)}
+
+  .panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:26px;box-shadow:var(--shadow)}
+  .panel + .panel{margin-top:18px}
+  .sim-label{font-family:"IBM Plex Mono";font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--faint-s);display:flex;align-items:center;gap:9px;margin-bottom:18px}
+  .sim-label .dot{width:7px;height:7px;border-radius:50%;background:var(--amber)}
+
+  /* shared controls */
+  .controls{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:22px}
+  .ctl{display:flex;align-items:center;gap:9px}
+  .ctl > span{font-family:"IBM Plex Mono";font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+  select{font-family:"Inter";font-size:14px;color:var(--ink);background:var(--surface-2);border:1px solid var(--line);border-radius:9px;padding:9px 12px;cursor:pointer}
+  .seg{display:inline-flex;background:var(--bg-2);border:1px solid var(--line);border-radius:999px;padding:4px;gap:4px}
+  .seg button{font-family:"IBM Plex Mono";font-size:12.5px;border:0;background:transparent;color:var(--muted);padding:8px 14px;border-radius:999px;cursor:pointer;transition:.2s}
+  .seg button.on{background:var(--surface);color:var(--ink);box-shadow:0 1px 3px rgba(70,52,20,.12)}
+  .seg.amber button.on{color:var(--amber);box-shadow:inset 0 0 0 1px var(--amber),0 1px 3px rgba(70,52,20,.1)}
+  .seg.teal button.on{color:var(--teal);box-shadow:inset 0 0 0 1px var(--teal),0 1px 3px rgba(70,52,20,.1)}
+  .runbtn{font-family:"IBM Plex Mono";font-size:13px;letter-spacing:.04em;background:var(--amber);color:#FFF7EB;border:0;border-radius:9px;padding:11px 18px;cursor:pointer;font-weight:600;transition:.18s}
+  .runbtn:hover{filter:brightness(1.06)}
+  .runbtn.teal{background:var(--teal);color:#EEFFFB}
+  .runbtn.violet{background:var(--violet);color:#F4F0FF}
+  .runbtn[disabled]{opacity:.5;cursor:default}
+
+  /* token playground */
+  .tokrow{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-bottom:18px;min-height:64px}
+  .tokunit{display:flex;flex-direction:column;align-items:center;gap:5px}
+  .tokchip{font-family:"IBM Plex Mono";font-size:13px;padding:7px 11px;border-radius:8px;background:var(--surface-2);border:1px solid var(--line);color:var(--ink);cursor:pointer;transition:.2s;white-space:nowrap}
+  .tokchip:hover{border-color:var(--amber)}
+  .tokunit.query .tokchip{background:var(--ink);color:var(--bg);border-color:var(--ink);font-weight:600}
+  .tokunit.scoring .tokchip{border-color:var(--amber);box-shadow:0 0 0 2px var(--amber-soft)}
+  .tokunit.attend .tokchip{background:var(--amber-soft);border-color:var(--amber);color:var(--amber-deep)}
+  .tokunit.selected .tokchip{background:var(--teal-soft);border-color:var(--teal);color:var(--teal-deep);font-weight:600}
+  .tokunit.future .tokchip{opacity:.32}
+  .scorebar{width:26px;height:34px;background:var(--surface-2);border-radius:4px 4px 0 0;display:flex;align-items:flex-end;overflow:hidden;border:1px solid var(--line-soft);border-bottom:0;opacity:0;transition:opacity .25s}
+  .scorebar.show{opacity:1}
+  .scorebar i{display:block;width:100%;background:linear-gradient(180deg,var(--amber),var(--amber-deep));height:0;transition:height .4s ease}
+  .tokunit.selected .scorebar i{background:linear-gradient(180deg,var(--teal),var(--teal-deep))}
+
+  .readbar{display:flex;gap:14px;flex-wrap:wrap;margin-top:6px}
+  .rb{flex:1;min-width:150px;background:var(--bg-2);border:1px solid var(--line-soft);border-radius:11px;padding:15px 16px}
+  .rb .lab{font-family:"IBM Plex Mono";font-size:10.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--faint-s);display:flex;align-items:center;gap:7px}
+  .rb .v{font-family:"Fraunces";font-weight:600;font-size:24px;margin-top:7px}
+  .rb.amber .v{color:var(--amber)} .rb.teal .v{color:var(--teal)} .rb.ink .v{color:var(--ink)}
+  .dotc{width:8px;height:8px;border-radius:50%;display:inline-block}
+
+  .mini-grid{display:inline-grid;gap:3px;margin-top:4px}
+  .gcell{width:14px;height:14px;border-radius:3px;background:var(--surface-2);border:1px solid var(--line-soft);transition:background .25s,transform .25s}
+  .gcell.dense{background:var(--amber);border-color:var(--amber-deep)}
+  .gcell.sparse{background:var(--teal);border-color:var(--teal-deep)}
+  .gcell.masked{background:transparent;border-color:transparent}
+
+  .callout{margin-top:20px;border-radius:11px;padding:14px 18px;font-size:14.5px}
+  .callout.teal{background:linear-gradient(90deg,var(--teal-soft),transparent);border:1px solid var(--teal)}
+  .callout.amber{background:linear-gradient(90deg,var(--amber-soft),transparent);border:1px solid var(--amber)}
+  .callout b{color:inherit}
+  .callout.teal b{color:var(--teal-deep)} .callout.amber b{color:var(--amber-deep)}
+
+  /* context slider */
+  .ctrlrow{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:22px}
+  .ctrlrow label{font-family:"IBM Plex Mono";font-size:12px;color:var(--muted);letter-spacing:.06em;text-transform:uppercase}
+  input[type=range]{-webkit-appearance:none;appearance:none;height:5px;border-radius:99px;background:var(--line);flex:1;min-width:180px;outline:none}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:var(--amber);cursor:pointer;border:3px solid var(--surface);box-shadow:0 1px 5px rgba(70,52,20,.3)}
+  input[type=range]::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:var(--amber);cursor:pointer;border:3px solid var(--surface)}
+  .ctxval{font-family:"Fraunces";font-weight:600;font-size:26px;min-width:120px}
+  .costgrid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .costcell{background:var(--bg-2);border:1px solid var(--line-soft);border-radius:11px;padding:16px}
+  .costcell .lab{font-family:"IBM Plex Mono";font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:var(--faint-s);display:flex;align-items:center;gap:8px}
+  .costcell .v{font-family:"Fraunces";font-weight:600;font-size:22px;margin-top:8px}
+  .costcell .track{height:8px;border-radius:99px;background:var(--surface-2);margin-top:12px;overflow:hidden}
+  .costcell .track i{display:block;height:100%;border-radius:99px;transition:width .35s ease}
+
+  /* indexshare lab */
+  .lab-grid{display:grid;grid-template-columns:1.4fr 1fr;gap:22px;align-items:start;margin-top:6px}
+  .lab-stack{display:flex;flex-direction:column;gap:6px}
+  .lrow{display:flex;align-items:center;gap:10px;opacity:.6;transition:opacity .25s,transform .25s}
+  .lrow.active{opacity:1}
+  .lrow .ln{font-family:"IBM Plex Mono";font-size:10px;color:var(--faint-s);width:48px;flex:0 0 auto}
+  .lrow .ind{width:34px;height:22px;border-radius:6px;border:1px solid var(--line);background:var(--bg-2);flex:0 0 auto;display:flex;align-items:center;justify-content:center;font-family:"IBM Plex Mono";font-size:8px;color:var(--faint-s);transition:.2s;text-align:center;line-height:1.05}
+  .lrow .strip{flex:1;display:flex;gap:2px}
+  .lrow .strip .c{flex:1;height:22px;border-radius:3px;background:var(--surface-2);transition:background .25s}
+  .lrow.fire .ind{border-color:var(--amber);color:var(--amber);background:var(--amber-soft)}
+  .lrow.fire .strip .c.on{background:var(--amber)}
+  .lrow.reuse .ind{border-color:var(--teal);color:var(--teal);background:var(--teal-soft)}
+  .lrow.reuse .strip .c.on{background:var(--teal-deep)}
+  .lrow .ind.run{animation:pulse .5s ease}
+  @keyframes pulse{0%{transform:scale(1)}40%{transform:scale(1.16)}100%{transform:scale(1)}}
+
+  .readout{background:var(--bg-2);border:1px solid var(--line);border-radius:12px;padding:20px;position:sticky;top:16px}
+  .readout h4{font-family:"IBM Plex Mono";font-weight:600;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint-s);margin:0 0 14px}
+  .meter{margin-bottom:16px}
+  .meter .top{display:flex;justify-content:space-between;align-items:baseline;font-family:"IBM Plex Mono";font-size:12px;color:var(--muted)}
+  .meter .top b{font-family:"Fraunces";font-weight:600;font-size:22px;color:var(--ink)}
+  .meter .track{height:9px;border-radius:99px;background:var(--surface-2);margin-top:8px;overflow:hidden}
+  .meter .track i{display:block;height:100%;width:100%;border-radius:99px;transition:width .4s ease,background .3s}
+  .bigdelta{text-align:center;border-top:1px dashed var(--line);padding-top:16px;margin-top:4px}
+  .bigdelta .n{font-family:"Fraunces";font-weight:600;font-size:38px;color:var(--teal)}
+  .bigdelta .l{font-family:"IBM Plex Mono";font-size:11px;color:var(--muted)}
+
+  /* MTP */
+  .spec-wrap{display:grid;grid-template-columns:1.3fr 1fr;gap:22px;align-items:start}
+  .decode-box{background:var(--bg-2);border:1px solid var(--line);border-radius:12px;padding:20px;min-height:130px;margin-top:16px}
+  .decode-box .ctx{color:var(--muted);font-family:"IBM Plex Mono";font-size:14px;line-height:2.1}
+  .tok{display:inline-block;padding:3px 8px;border-radius:6px;margin:2px;font-family:"IBM Plex Mono";font-size:13px;border:1px solid transparent;transition:.25s}
+  .tok.draft{background:var(--violet-soft);border-color:var(--violet);color:var(--violet)}
+  .tok.acc{background:rgba(44,154,87,.13);border-color:var(--green);color:var(--green)}
+  .tok.rej{background:rgba(192,66,60,.1);border-color:var(--red);color:var(--red);text-decoration:line-through}
+  .tok.fix{background:var(--teal-soft);border-color:var(--teal);color:var(--teal-deep)}
+  .spec-side .meter .top b{color:var(--violet)}
+  .ablation{margin-top:6px}
+  .abar{display:flex;align-items:center;gap:12px;margin:9px 0}
+  .abar .nm{font-family:"IBM Plex Mono";font-size:11px;color:var(--muted);width:132px;flex:0 0 auto}
+  .abar .tr{flex:1;height:20px;background:var(--surface-2);border-radius:5px;overflow:hidden}
+  .abar .tr i{display:block;height:100%;background:linear-gradient(90deg,var(--violet),rgba(106,79,203,.4));border-radius:5px;width:0;transition:width 1s ease}
+  .abar.best .tr i{background:linear-gradient(90deg,var(--teal),var(--violet))}
+  .abar .vl{font-family:"IBM Plex Mono";font-size:12px;color:var(--ink);width:36px;text-align:right;flex:0 0 auto}
+
+  /* competitive */
+  .bench-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px}
+  .bcard{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:18px;box-shadow:var(--shadow)}
+  .bcard .bn{font-family:"Fraunces";font-weight:600;font-size:30px}
+  .bcard .bl{font-family:"IBM Plex Mono";font-size:11px;color:var(--muted);margin-top:4px}
+  .bcard .sub{font-size:12px;color:var(--faint-s);margin-top:8px}
+  .bcard.hi{border-color:var(--teal);background:linear-gradient(180deg,var(--teal-soft),var(--surface))}
+  .bcard.hi .bn{color:var(--teal)}
+  .keytake{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:30px}
+  .kt{border-left:2px solid var(--amber);padding:4px 0 4px 16px}
+  .kt:nth-child(2){border-color:var(--teal)} .kt:nth-child(3){border-color:var(--violet)}
+  .kt h4{font-size:16px;margin:0 0 6px}
+  .kt p{margin:0;font-size:13.5px;color:var(--muted)}
+
+  footer{padding:48px 0 70px;border-top:1px solid var(--line-soft);color:var(--muted);font-size:13.5px}
+  .src{display:flex;flex-direction:column;gap:7px;margin:16px 0 24px;font-family:"IBM Plex Mono";font-size:12.5px}
+  .src a{color:var(--muted);text-decoration:none;border-bottom:1px solid var(--line)}
+  .src a:hover{color:var(--teal-deep);border-color:var(--teal)}
+  .note{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 18px;font-size:13px;color:var(--muted)}
+  .note b{color:var(--ink)}
+  .byline{margin-top:24px;font-family:"IBM Plex Mono";font-size:12px;color:var(--faint-s)}
+
+  :focus-visible{outline:2px solid var(--teal);outline-offset:3px;border-radius:4px}
+
+  @media (max-width:860px){
+    .hero-grid{grid-template-columns:1fr;gap:32px}
+    .lab-grid{grid-template-columns:1fr}
+    .spec-wrap{grid-template-columns:1fr}
+    .costgrid{grid-template-columns:1fr}
+    .keytake{grid-template-columns:1fr}
+    .readout{position:static}
+    h1.cover-title{font-size:clamp(46px,15vw,86px)}
+    .cover-top .brandmark{font-size:11px}
+  }
+  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+  /* ===================== COVER / TITLE ===================== */
+  header.cover{position:relative;min-height:100vh;min-height:100svh;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:80px 24px 70px;overflow:hidden;border-bottom:1px solid var(--line-soft)}
+  #netbg{position:absolute;inset:0;width:100%;height:100%;display:block;z-index:0;pointer-events:none}
+  .cover-top{position:absolute;top:0;left:0;right:0;z-index:2;display:flex;justify-content:space-between;align-items:center;gap:16px;padding:22px clamp(22px,4vw,42px);flex-wrap:wrap}
+  .cover-inner{position:relative;z-index:2;max-width:860px;animation:rise .9s ease both}
+  @keyframes rise{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:none}}
+  .cover .guide-pill{display:inline-flex;align-items:center;gap:9px;font-family:"IBM Plex Mono";font-size:12.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--teal-deep);background:rgba(252,250,244,.7);backdrop-filter:blur(6px);border:1px solid var(--teal-soft);padding:8px 16px;border-radius:999px}
+  .cover .guide-pill::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--teal);box-shadow:0 0 0 3px var(--teal-soft)}
+  h1.cover-title{font-family:"Fraunces",Georgia,serif;font-optical-sizing:auto;font-weight:300;font-size:clamp(52px,10.5vw,138px);line-height:.96;letter-spacing:-.025em;margin:26px 0 0}
+  h1.cover-title .line2{font-weight:400;font-style:italic;background:linear-gradient(100deg,var(--amber) 8%,var(--violet) 54%,var(--teal) 96%);-webkit-background-clip:text;background-clip:text;color:transparent;padding-right:.06em}
+  .cover-sub{font-family:"Inter";font-size:clamp(16px,2.2vw,21px);line-height:1.55;color:var(--muted);max-width:34ch;margin:28px auto 0}
+  .cover-sub b{color:var(--ink);font-weight:600}
+  .cta-row{display:flex;gap:13px;flex-wrap:wrap;justify-content:center;margin-top:40px}
+  .cta{font-family:"Inter";font-size:15px;font-weight:600;text-decoration:none;padding:15px 26px;border-radius:999px;transition:.18s;cursor:pointer;border:1px solid transparent;display:inline-flex;align-items:center;gap:9px}
+  .cta.primary{background:var(--ink);color:var(--bg)}
+  .cta.primary:hover{transform:translateY(-1px);box-shadow:0 10px 24px -12px rgba(44,40,35,.6)}
+  .cta.ghost{background:rgba(252,250,244,.55);backdrop-filter:blur(6px);border-color:var(--line);color:var(--ink)}
+  .cta.ghost:hover{border-color:var(--amber);color:var(--amber-deep)}
+  .grounding{margin-top:34px;font-family:"IBM Plex Mono";font-size:12px;color:var(--faint-s);display:flex;gap:12px;flex-wrap:wrap;justify-content:center;align-items:center}
+  .grounding span{color:var(--faint-s)}
+  .grounding a{color:var(--muted);text-decoration:none;border-bottom:1px solid var(--line)}
+  .grounding a:hover{color:var(--teal-deep);border-color:var(--teal)}
+  .scrollcue{position:absolute;bottom:24px;left:50%;transform:translateX(-50%);z-index:2;font-family:"IBM Plex Mono";font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--faint-s);text-decoration:none;display:flex;flex-direction:column;align-items:center;gap:8px}
+  .scrollcue .arr{font-size:15px;animation:bob 1.8s ease-in-out infinite}
+  @keyframes bob{0%,100%{transform:translateY(0)}50%{transform:translateY(5px)}}
+  .thesis-sec{padding:64px 0;border-top:0}
+
+  /* ===================== DEEP DIVE ===================== */
+  .deepblock{margin-top:6px;border-top:1px dashed var(--line);padding-top:20px}
+  .deeper{font-family:"IBM Plex Mono";font-size:12.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);background:transparent;border:1px solid var(--line);border-radius:999px;padding:10px 17px;cursor:pointer;display:inline-flex;align-items:center;gap:10px;transition:.2s}
+  .deeper:hover{border-color:var(--amber);color:var(--amber-deep)}
+  .deeper .chev{transition:transform .3s;font-size:13px}
+  .deeper[aria-expanded="true"] .chev{transform:rotate(180deg)}
+  .deepwrap{display:grid;grid-template-rows:0fr;transition:grid-template-rows .42s ease}
+  .deepwrap.open{grid-template-rows:1fr}
+  .deepinner{overflow:hidden}
+  .deepdive{padding-top:22px;max-width:70ch}
+  .levels{display:inline-flex;background:var(--bg-2);border:1px solid var(--line);border-radius:999px;padding:4px;gap:3px;margin-bottom:22px}
+  .levels button{font-family:"IBM Plex Mono";font-size:11.5px;letter-spacing:.04em;border:0;background:transparent;color:var(--muted);padding:8px 14px;border-radius:999px;cursor:pointer;transition:.18s;display:inline-flex;align-items:center;gap:7px}
+  .levels button .lv{font-size:9.5px;color:var(--faint-s);letter-spacing:.08em}
+  .levels button:hover{color:var(--ink)}
+  .levels button.on{background:var(--surface);color:var(--ink);box-shadow:0 1px 3px rgba(70,52,20,.12)}
+  .levels button.on .lv{color:var(--amber-deep)}
+  @keyframes lfade{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+  .deepdive p{font-size:15.5px;color:var(--muted);margin:0 0 15px;line-height:1.75}
+  .deepdive p:last-child{margin-bottom:2px}
+  .deepdive .src-tag{font-family:"IBM Plex Mono";font-size:11px;letter-spacing:.05em;color:var(--faint-s);margin-top:4px}
+  .kw{font-weight:600;border-bottom:1px solid transparent;padding-bottom:1px}
+  .kw.a{color:var(--amber-deep);border-color:var(--amber-soft)}
+  .kw.t{color:var(--teal-deep);border-color:var(--teal-soft)}
+  .kw.v{color:var(--violet);border-color:var(--violet-soft)}
+  .kw.i{color:var(--ink);border-color:var(--line)}
+  .level-bar{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:4px 0 22px}
+  .level-bar .ll{font-family:"IBM Plex Mono";font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--faint-s)}
+  .level-seg{display:inline-flex;background:var(--bg-2);border:1px solid var(--line);border-radius:999px;padding:4px;gap:3px}
+  .level-seg button{font-family:"IBM Plex Mono";font-size:11.5px;letter-spacing:.04em;border:0;background:transparent;color:var(--muted);padding:7px 14px;border-radius:999px;cursor:pointer;transition:.18s}
+  .level-seg button:hover{color:var(--ink)}
+  .level-seg button.on{background:var(--surface);color:var(--ink);box-shadow:0 1px 3px rgba(70,52,20,.12)}
+  .level-pane{display:none;animation:fadein .28s ease}
+  .level-pane.on{display:block}
+  @keyframes fadein{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+  /* button label swap: .bl shown desktop, .bs shown mobile */
+  .seg .bs{display:none}
+  /* ═══════════════════════════ 620px · PHONE ══════════════════════════════ */
+  @media (max-width:620px){
+
+    /* ── cover ── */
+    .cover-top .pill{display:none}
+    header.cover{padding:74px 20px 60px}
+    h1.cover-title{font-size:clamp(36px,12.5vw,54px);line-height:.99;margin-top:18px}
+    .cover-sub{font-size:clamp(14px,4.5vw,17px);margin-top:18px;max-width:none}
+    .cta-row{flex-direction:column;align-items:stretch;gap:10px;margin-top:26px}
+    .cta{justify-content:center;padding:15px 20px}
+    .grounding{margin-top:20px;gap:8px;font-size:11px}
+    .scrollcue{display:none}
+
+    /* ── global spacing ── */
+    section{padding:44px 0}
+    .wrap{padding:0 16px}
+    .panel{padding:18px 16px}
+    .sec-head{margin-bottom:20px}
+    .sec-head h2{font-size:clamp(22px,7vw,30px)}
+    .sec-head p{font-size:15px}
+    .thesis-sec{padding:46px 0}
+
+    /* ── thesis / hero ── */
+    .hero-stats{gap:14px}
+    .stat .n{font-size:24px}
+    .stat .l{font-size:10px}
+    .hrow .tag{display:none}
+    .bigdelta .n{font-size:30px}
+
+    /* ── controls: stack label above control, full-width ── */
+    .controls{gap:8px}
+    .ctl{flex-direction:column;align-items:flex-start;gap:6px;width:100%}
+    select{width:100%;min-height:44px;font-size:14px;box-sizing:border-box}
+    .ctl .seg{display:flex;width:100%;box-sizing:border-box}
+    .seg button{padding:8px 6px;font-size:10.5px;letter-spacing:.01em;flex:1;min-height:38px}
+    .seg .bl{display:none}
+    .seg .bs{display:inline}
+    .controls .runbtn,.controls .runbtn.teal,.controls .runbtn.violet{
+      width:100%;min-height:44px;box-sizing:border-box;margin-top:2px;
+      text-align:center;display:flex;justify-content:center;align-items:center}
+
+    /* ── slider ── */
+    .ctrlrow{gap:10px;flex-wrap:wrap}
+    input[type=range]{min-width:80px}
+    .ctxval{font-size:20px;min-width:68px}
+    .ctrlrow label{width:100%;margin-bottom:-4px}
+
+    /* ── token playground ── */
+    .tokchip{font-size:12px;padding:10px;min-height:40px;line-height:1.1}
+    .tokrow{gap:5px;min-height:52px}
+    .scorebar{width:20px}
+    .tokunit{gap:3px}
+
+    /* ── readbar ── */
+    .readbar{gap:10px}
+    .rb{min-width:130px}
+    .rb .v{font-size:20px}
+    .gcell{width:11px;height:11px}
+
+    /* ── IndexShare layer strip ── */
+    .lab-stack{gap:5px}
+    .lrow{gap:5px}
+    .lrow .ln{width:34px;font-size:9px}
+    .lrow .ind{width:28px;height:20px;font-size:7.5px}
+    .lrow .strip .c{height:20px}
+
+    /* ── MTP ablation + decode ── */
+    .abar .nm{width:96px;font-size:10px}
+    .abar{gap:8px}
+    .abar .tr{height:18px}
+    .decode-box{padding:14px}
+    .decode-box .ctx{font-size:13px;line-height:1.9}
+    .tok{font-size:12px;padding:3px 7px}
+
+    /* ── deep dives ── */
+    .deepdive p{font-size:14.5px}
+    .deepdive .src-tag{font-size:10.5px}
+    .level-bar{gap:10px;margin-bottom:18px}
+    .level-seg{display:flex;width:100%;box-sizing:border-box}
+    .level-seg button{flex:1;padding:8px 6px;font-size:11px;min-height:38px}
+    .deeper{width:100%;justify-content:space-between;box-sizing:border-box;border-radius:12px}
+    .deepblock{padding-top:18px}
+
+    /* ── bench cards: 2 per row ── */
+    .bench-grid{grid-template-columns:1fr 1fr}
+    .bcard .bn{font-size:22px}
+    .bcard .bl{font-size:10.5px}
+    .bcard .sub{font-size:11px}
+    .bcard{padding:14px}
+
+    /* ── keytake ── */
+    .keytake{margin-top:18px;gap:12px}
+    .kt p{font-size:13px}
+    .kt h4{font-size:14px}
+
+    /* ── footer ── */
+    footer{padding:40px 0 60px}
+    .src{font-size:11px}
+    .note{font-size:12px;padding:12px 14px}
+    .byline{font-size:11px}
+  }
+</style>
+</head>
+<body>
+
+<header class="cover">
+  <canvas id="netbg" aria-hidden="true"></canvas>
+  <div class="cover-top">
+    <div class="brandmark"><span class="brand-dot"></span>GLM-5.2 · ARCHITECTURE NOTES</div>
+    <div class="pill">arXiv:2603.12201 · 17 Jun 2026</div>
+  </div>
+  <div class="cover-inner">
+    <span class="guide-pill">Interactive architecture walkthrough</span>
+    <h1 class="cover-title">The cost of<br><span class="line2">attention</span></h1>
+    <p class="cover-sub">How GLM-5.2 makes a <b>million-token context</b> cheap enough to actually use — dense attention, sparse attention, and the IndexShare trick, taken apart one interaction at a time.</p>
+    <div class="cta-row">
+      <a class="cta primary" href="#dense">Start the walkthrough</a>
+      <a class="cta ghost" href="#indexshare">Skip to IndexShare</a>
+      <a class="cta ghost" href="#mtp">Skip to the MTP layer →</a>
+    </div>
+    <div class="grounding">
+      <span>Grounded in</span>
+      <a href="https://huggingface.co/blog/zai-org/glm-52-blog" target="_blank" rel="noopener">Z.ai release</a>
+      <a href="https://arxiv.org/abs/2603.12201" target="_blank" rel="noopener">IndexCache · arXiv:2603.12201</a>
+      <a href="https://arxiv.org/abs/2512.02556" target="_blank" rel="noopener">DeepSeek-V3.2</a>
+    </div>
+  </div>
+  <a class="scrollcue" href="#overview">Scroll to begin<span class="arr">↓</span></a>
+</header>
+
+<div class="wrap">
+<section class="thesis-sec" id="overview">
+  <div class="hero-grid">
+    <div>
+      <span class="eyebrow">Cross-layer index reuse</span>
+      <h1 class="title" style="margin-top:18px">Two quadratic walls.<br>GLM-5.2 takes down <span class="t">both</span>.</h1>
+      <p class="lede">Start with plain attention, watch sparse attention knock down the first wall, then see why a second one stays standing — and how IndexShare finally clears it.</p>
+      <div class="hero-stats">
+        <div class="stat amber"><div class="n">¾</div><div class="l">of indexer work skipped per block of layers</div></div>
+        <div class="stat teal"><div class="n">2.9×</div><div class="l">fewer per-token FLOPs at 1M context</div></div>
+        <div class="stat teal"><div class="n">+20%</div><div class="l">longer speculative-decode runs</div></div>
+      </div>
+    </div>
+    <div class="stack-card" aria-hidden="true">
+      <div class="cap"><span>forward pass</span><span id="heroTick">layers 1–12</span></div>
+      <div class="hstack" id="heroStack"></div>
+      <div class="stack-legend">
+        <div class="lg"><i class="ia"></i> indexer runs (costs FLOPs)</div>
+        <div class="lg"><i class="it"></i> indices reused (free)</div>
+      </div>
+    </div>
+  </div>
+</section>
+</div>
+
+<!-- ============ 00 DENSE ATTENTION ============ -->
+<section id="dense">
+<div class="wrap">
+  <div class="sec-head">
+    <span class="eyebrow">00 · Plain attention</span>
+    <h2>Every token looks at every other token.</h2>
+    <p>In ordinary attention, to process one token the model compares it against all the tokens before it. Do that for the whole sequence and the comparisons grow with the <i>square</i> of the length, L². Fine at 2K tokens; brutal at a million. This is wall one.</p>
+    <span class="wall-tag up">Wall 1 · attention is O(L²)</span>
+  </div>
+
+  <div class="panel">
+    <div class="sim-label"><span class="dot"></span>Simulation · pick a sentence, then click a token to make it the current one</div>
+    <div class="controls">
+      <div class="ctl"><span>Sentence</span>
+        <select id="denseSent" aria-label="Choose example sentence"></select>
+      </div>
+    </div>
+    <div class="tokrow" id="denseRow"></div>
+    <div class="readbar">
+      <div class="rb amber"><div class="lab"><span class="dotc" style="background:var(--amber)"></span>Comparisons · this token</div><div class="v" id="denseQ">—</div></div>
+      <div class="rb ink"><div class="lab"><span class="dotc" style="background:var(--ink)"></span>Comparisons · whole sequence</div><div class="v" id="denseTotal">—</div></div>
+      <div class="rb amber"><div class="lab">Causal attention map · all cells filled</div><div class="mini-grid" id="denseGrid" style="margin-top:8px"></div></div>
+    </div>
+    <div class="callout amber">Every shaded cell is real compute. Nothing is skipped — that is exactly the cost sparse attention sets out to cut.</div>
+  </div>
+</div>
+
+
+
+<div class="wrap">
+  <div class="deepblock">
+    <button class="deeper" aria-expanded="false"><span class="dl">Go deeper</span><span class="chev">↓</span></button>
+    <div class="deepwrap"><div class="deepinner"><div class="deepdive">
+      <div class="level-bar">
+        <span class="ll">Reading level</span>
+        <div class="level-seg" role="tablist">
+          <button class="lv on" data-lv="eli5">ELI5</button>
+          <button class="lv" data-lv="student">Student</button>
+          <button class="lv" data-lv="research">Researcher</button>
+        </div>
+      </div>
+      <div class="level-pane on" data-pane="eli5">
+        <p>Imagine you are reading a sentence, and to understand each word you have to glance back at <span class="kw i">every word</span> that came before it. The first word is easy. By the time you reach the tenth word you look back at nine. By the hundredth, ninety-nine. The further you read, the more glancing-back there is.</p>
+        <p>A regular AI model reads exactly like that. To understand one word it peeks at all the earlier ones. If a story is twice as long, the peeking is not twice as much — it is <span class="kw a">four times</span> as much. Make the story a million words and the peeking becomes a mountain of work. That is the problem we have to fix.</p>
+      </div>
+      <div class="level-pane" data-pane="student">
+        <p>In a transformer, each token is turned into a <span class="kw i">query</span> and compared with the <span class="kw i">key</span> of every token it is allowed to see. With causal masking, the token at position t scores positions 1 through t; those scores become softmax weights that mix in the matching values. Because each of L tokens compares with up to L others, the total number of query–key comparisons grows as <span class="kw a">L²</span> — the full lower triangle you see filling in above.</p>
+        <p>A few thousand tokens is no problem. Long-context agentic workloads — coding agents that run for hours over large repositories — are a different matter: doubling the context quadruples the work, so a 1M window is on the order of 250,000× the attention of a 2K one. The way out comes from a useful property of attention itself: for any query, almost all the weight ends up on a small subset of tokens. If you could cheaply predict which subset, you could skip the rest. That is the path <span class="kw t">sparse attention</span> takes.</p>
+      </div>
+      <div class="level-pane" data-pane="research">
+        <p>Standard scaled dot-product self-attention computes A = softmax(QKᵀ / √d) V with a causal mask, scoring each query against every preceding key in O(L²d) time and O(L²) memory for the score matrix. For autoregressive inference one retains only the per-token KV cache, but the prefill pass still pays the full L² cost. Long-context agentic workloads — the defining use case the IndexCache authors call out — have made this cost the dominant variable in both latency and serving margin.</p>
+        <p>The motivation for sparsifying attention is empirical, not just asymptotic: softmax attention is highly skewed, with the bulk of mass concentrating on a small fraction of keys per query. If that subset can be predicted by a substantially cheaper module than attention itself, the model can attend over an O(k) selection rather than the full O(L) context, replacing the dominant quadratic with O(Lk). Whether that prediction can be made faithfully — and how cheaply — is the design question the next sections answer.</p>
+      </div>
+      <p class="src-tag">Background: standard transformer attention; long-context motivation per IndexCache (arXiv:2603.12201).</p>
+    </div></div></div>
+  </div>
+</div>
+</section>
+
+<!-- ============ 01 SPARSE ATTENTION ============ -->
+<section id="sparse">
+<div class="wrap">
+  <div class="sec-head">
+    <span class="eyebrow">01 · Sparse attention (DSA)</span>
+    <h2>A lightning indexer picks the few tokens worth reading.</h2>
+    <p>DeepSeek Sparse Attention adds a tiny, fast scorer. For the current token it rates every earlier token, keeps only the top-k, and runs real attention over just those. Wall one falls: the heavy attention step goes from O(L²) to O(Lk).</p>
+    <span class="wall-tag down">Wall 1 · cleared → attention is O(Lk)</span>
+  </div>
+
+  <div class="panel">
+    <div class="sim-label"><span class="dot" style="background:var(--teal)"></span>Simulation · choose how many tokens to keep, then run the indexer</div>
+    <div class="controls">
+      <div class="ctl"><span>Sentence</span><select id="sparseSent" aria-label="Choose example sentence"></select></div>
+      <div class="ctl"><span>Keep top-k</span>
+        <div class="seg teal" id="kSeg">
+          <button data-k="2">k = 2</button>
+          <button data-k="3" class="on">k = 3</button>
+          <button data-k="4">k = 4</button>
+        </div>
+      </div>
+      <button class="runbtn teal" id="sparseRun">▶ Run indexer</button>
+    </div>
+    <div class="tokrow" id="sparseRow"></div>
+    <div class="readbar">
+      <div class="rb teal"><div class="lab"><span class="dotc" style="background:var(--teal)"></span>Attention reads · this token</div><div class="v" id="sparseAttn">—</div></div>
+      <div class="rb amber"><div class="lab"><span class="dotc" style="background:var(--amber)"></span>Indexer scored · this token</div><div class="v" id="sparseIdx">—</div></div>
+      <div class="rb ink"><div class="lab">Reads saved vs plain attention</div><div class="v" id="sparseSaved">—</div></div>
+    </div>
+    <div class="callout amber">Notice the second number: to keep <b>k</b> tokens the indexer still had to <b>score every earlier token</b> — and it repeats that in every layer. The heavy attention shrank; the scoring did not.</div>
+  </div>
+</div>
+
+
+
+<div class="wrap">
+  <div class="deepblock">
+    <button class="deeper" aria-expanded="false"><span class="dl">Go deeper</span><span class="chev">↓</span></button>
+    <div class="deepwrap"><div class="deepinner"><div class="deepdive">
+      <div class="level-bar">
+        <span class="ll">Reading level</span>
+        <div class="level-seg" role="tablist">
+          <button class="lv on" data-lv="eli5">ELI5</button>
+          <button class="lv" data-lv="student">Student</button>
+          <button class="lv" data-lv="research">Researcher</button>
+        </div>
+      </div>
+      <div class="level-pane on" data-pane="eli5">
+        <p>Reading every previous word is too much work. So the model gets a <span class="kw a">tiny helper</span> that takes a quick look at all the earlier words and points at the few that actually matter for the next one. The big careful reader only reads <span class="kw t">those few</span>.</p>
+        <p>If the tiny helper picks well, the model gets the same answer for a lot less work. That is the whole idea of sparse attention: do real reading on a small handful of important words instead of all of them.</p>
+        <p>There is one quiet snag — the helper still has to <span class="kw a">glance at every earlier word</span> to decide which ones matter, every single time. That little glance is going to come back to bite us in a moment.</p>
+      </div>
+      <div class="level-pane" data-pane="student">
+        <p>DeepSeek Sparse Attention — the mechanism GLM-5 inherits — breaks each attention layer into two stages: selection, then computation. Selection runs through a small fast network called the <span class="kw a">lightning indexer</span>. For the current query it scores every earlier token: each indexer head multiplies a low-rank query and key, applies a ReLU so only positive evidence counts, and learned weights fold the heads into one relevance score per past token. Few heads, low-rank projections and FP8 arithmetic make it roughly an order of magnitude cheaper per FLOP than the real attention it steers.</p>
+        <p>The model keeps only the <span class="kw t">top-k</span> highest-scoring tokens — k is around 2048 in DeepSeek-V3.2 and GLM-5 — and runs full Multi-head Latent Attention over just those. That turns the heavy step from O(L²) into <span class="kw t">O(Lk)</span>: a fixed budget of the most relevant tokens, chosen freshly for each query and picked token-by-token from anywhere in the context, not in fixed blocks or windows.</p>
+        <p>The indexer is learned, not heuristic. DeepSeek initialises it with a warm-up in which the main model is frozen and the indexer is trained, by KL-divergence against the dense attention distribution, to imitate what full attention would have selected. The <span class="kw a">snag</span>: that cheap scorer still has to look at every earlier token to pick its top-k, and DSA runs it again, independently, in every layer.</p>
+      </div>
+      <div class="level-pane" data-pane="research">
+        <p>DSA (Liu et al., 2025) factors each attention layer into a <i>selection</i> stage and a <i>computation</i> stage. Selection is performed by a <span class="kw a">lightning indexer</span> with H_I heads (≈64) and low-rank d_I projections (≈128): for query t and past token s, the score is I<sub>t,s</sub> = Σ<sub>i</sub> w<sup>i</sup><sub>t</sub> · ReLU(q<sup>i</sup><sub>t,:</sub> · k<sup>i</sup><sub>s,:</sub>). ReLU-gating, low-rank projections and FP8 arithmetic make the indexer roughly an order of magnitude cheaper per FLOP than MLA. The indexer maintains a compact 128-dim key cache per token versus 512 for MLA, which reduces per-step HBM bandwidth in addition to FLOPs.</p>
+        <p>Computation runs standard Multi-head Latent Attention over the indexer's <span class="kw t">top-k</span> selection (k≈2048), reducing the dominant attention term from O(L²) to <span class="kw t">O(Lk)</span>. Selection is token-level and content-adaptive — not block-sparse or windowed — so any past token can be retrieved at any layer if the indexer judges it relevant.</p>
+        <p>The indexer is trained, not hand-tuned. DeepSeek-V3.2 introduces DSA through two-stage continued pre-training: a brief dense warm-up freezes the backbone and fits the indexer against the L1-normalised, head-aggregated dense attention distribution via KL divergence, after which the full sparse stack is fine-tuned end-to-end. The unresolved cost is that the indexer's scoring is itself O(L²) and is recomputed independently at every layer — exactly the redundancy IndexCache exploits.</p>
+      </div>
+      <p class="src-tag">Sources: DeepSeek-V3.2 technical report (arXiv:2512.02556); IndexCache (arXiv:2603.12201) §Preliminary.</p>
+    </div></div></div>
+  </div>
+</div>
+</section>
+
+<!-- ============ 02 THE SECOND WALL ============ -->
+<section id="secondwall">
+<div class="wrap">
+  <div class="sec-head">
+    <span class="eyebrow">02 · The wall that's left</span>
+    <h2>The indexer is quadratic too — and it never stopped repeating.</h2>
+    <p>That cheap little scorer is still O(L²), because it rates all-against-all. At short context nobody notices. Push toward 1M tokens, run it fresh in dozens of layers, and the indexer quietly becomes the bill. This is wall two.</p>
+    <span class="wall-tag up">Wall 2 · the indexer is still O(L²), every layer</span>
+  </div>
+
+  <div class="panel">
+    <div class="ctrlrow">
+      <label for="ctx">Context length</label>
+      <input type="range" id="ctx" min="0" max="100" value="42" aria-label="Context length" />
+      <div class="ctxval mono" id="ctxVal">128K</div>
+    </div>
+    <div class="costgrid">
+      <div class="costcell">
+        <div class="lab"><span class="dotc" style="background:var(--amber)"></span> Indexer cost · run every layer &nbsp;<span class="mono" style="color:var(--faint-s)">∝ L²</span></div>
+        <div class="v" id="costStd" style="color:var(--amber)">—</div>
+        <div class="track"><i id="trackStd" style="background:linear-gradient(90deg,var(--amber),var(--amber-deep));width:10%"></i></div>
+      </div>
+      <div class="costcell">
+        <div class="lab"><span class="dotc" style="background:var(--teal)"></span> Indexer cost · shared 1-in-4 &nbsp;<span class="mono" style="color:var(--faint-s)">∝ L²/4</span></div>
+        <div class="v" id="costShare" style="color:var(--teal)">—</div>
+        <div class="track"><i id="trackShare" style="background:linear-gradient(90deg,var(--teal),var(--teal-deep));width:3%"></i></div>
+      </div>
+    </div>
+    <div class="callout amber">Both curves still bend upward — sharing doesn't change the math, it changes <b>how often you pay it</b>. Drag to 1M and the gap between paying every layer and paying once per four becomes the whole ballgame.</div>
+  </div>
+</div>
+
+
+
+<div class="wrap">
+  <div class="deepblock">
+    <button class="deeper" aria-expanded="false"><span class="dl">Go deeper</span><span class="chev">↓</span></button>
+    <div class="deepwrap"><div class="deepinner"><div class="deepdive">
+      <div class="level-bar">
+        <span class="ll">Reading level</span>
+        <div class="level-seg" role="tablist">
+          <button class="lv on" data-lv="eli5">ELI5</button>
+          <button class="lv" data-lv="student">Student</button>
+          <button class="lv" data-lv="research">Researcher</button>
+        </div>
+      </div>
+      <div class="level-pane on" data-pane="eli5">
+        <p>Even the <span class="kw a">tiny helper</span> has a hidden cost. To pick the few important words, it has to peek at every single earlier word — and it has to do this fresh at every step of the model's thinking.</p>
+        <p>On a short story that peeking is so cheap nobody notices. On a <span class="kw t">million-word</span> story, run dozens of times because the model thinks in many layers, those little peeks pile up into a giant new pile of work.</p>
+        <p>Here is the funny part the researchers spotted: when you look at the helper's picks across nearby thinking steps, they are <span class="kw t">almost the same</span> every time. The model is doing the same look-around over and over. That waste is exactly what we are about to remove.</p>
+      </div>
+      <div class="level-pane" data-pane="student">
+        <p>Sparse attention shrank the expensive step, but it quietly left a second quadratic cost in place. To choose its top-k, the <span class="kw a">indexer</span> still scores the current query against all L earlier tokens, so the indexer's own work is <span class="kw a">O(L²) per layer</span> — even though the attention it now feeds is linear. Its low constant factor (roughly an order of magnitude cheaper per FLOP than attention) is what hides the problem at short context lengths.</p>
+        <p>At scale the disguise drops. Push the window toward <span class="kw t">1M tokens</span> and run a fresh indexer in every layer of a frontier model, and scoring becomes a substantial share of the attention budget — large enough to bottleneck long-context inference. The IndexCache authors locate the waste precisely: the indexer is recomputed independently at every layer, yet the <span class="kw t">top-k it selects barely changes from one layer to the next</span>. Neighbouring layers re-derive almost the same set of important tokens from scratch — and that redundancy is the opening the next idea walks through.</p>
+      </div>
+      <div class="level-pane" data-pane="research">
+        <p>DSA leaves the indexer's own complexity untouched: for each query it must still score against the full preceding context, so indexer FLOPs scale as O(L²) per layer and the total indexer cost across an N-layer stack is O(NL²). At short L the small per-FLOP constant — few heads, low-rank, FP8 — keeps this term negligible. At L ≈ 10⁶ across tens of layers it becomes a leading contributor to prefill cost and an increasingly material fraction of decode time as well.</p>
+        <p>IndexCache's observation is what makes the cost recoverable: the per-layer <span class="kw t">top-k selections are highly correlated</span> across consecutive layers, mirroring the cross-layer redundancy that motivated KV-sharing schemes in dense attention. The authors quantify this and show that simple inheritance patterns — keep one indexer per window, reuse its indices in the rest — preserve language-modelling quality. The bound is therefore not on the indexer's asymptotic complexity but on how often you must pay it, which is exactly what the next mechanism reduces.</p>
+      </div>
+      <p class="src-tag">Source: IndexCache (arXiv:2603.12201), abstract & §Method.</p>
+    </div></div></div>
+  </div>
+</div>
+</section>
+
+<!-- ============ 03 INDEXSHARE ============ -->
+<section id="indexshare">
+<div class="wrap">
+  <div class="sec-head">
+    <span class="eyebrow">03 · IndexShare</span>
+    <h2>Adjacent layers were choosing almost the same tokens anyway.</h2>
+    <p>The key observation behind the paper: a layer's top-k barely changes from the layer above it. So GLM-5.2 splits layers into <b style="color:var(--amber)">Full</b> layers that run the indexer and <b style="color:var(--teal)">Shared</b> layers that inherit those indices. Choose how often a Full layer appears and run the pass.</p>
+    <span class="wall-tag down">Wall 2 · cleared → indexer runs once per window</span>
+  </div>
+
+  <div class="panel">
+    <div class="sim-label"><span class="dot"></span>Simulation · set the sharing window, then run a 12-layer forward pass</div>
+    <div class="controls">
+      <div class="ctl"><span>Index every</span>
+        <div class="seg amber" id="winSeg">
+          <button data-w="1" class="on"><span class="bl">1 layer · standard</span><span class="bs">Standard</span></button>
+          <button data-w="2"><span class="bl">2 layers</span><span class="bs">Every 2nd</span></button>
+          <button data-w="4"><span class="bl">4 layers · GLM-5.2</span><span class="bs">GLM-5.2</span></button>
+        </div>
+      </div>
+      <button class="runbtn" id="runPass">▶ Run forward pass</button>
+    </div>
+    <div class="lab-grid">
+      <div class="lab-stack" id="labStack"></div>
+      <div class="readout">
+        <h4>Indexer budget · 12 layers</h4>
+        <div class="meter"><div class="top"><span>Indexer runs</span><b id="mRuns">12</b></div><div class="track"><i id="mRunsBar" style="background:var(--amber)"></i></div></div>
+        <div class="meter"><div class="top"><span>Relative indexer FLOPs</span><b id="mFlops">100%</b></div><div class="track"><i id="mFlopsBar" style="background:var(--amber)"></i></div></div>
+        <div class="bigdelta"><div class="n" id="mDelta">1.0×</div><div class="l" id="mDeltaL">baseline · every layer indexes</div></div>
+      </div>
+    </div>
+    <div class="callout teal" style="margin-top:22px">In GLM-5.2 the window is 4: removing the indexer from three of every four layers cuts <b>per-token FLOPs by 2.9×</b> at 1M context — with <b>better</b> long-context scores than GLM-5.1, because the model was trained this way from mid-training, not patched afterward.</div>
+  </div>
+</div>
+
+
+
+<div class="wrap">
+  <div class="deepblock">
+    <button class="deeper" aria-expanded="false"><span class="dl">Go deeper</span><span class="chev">↓</span></button>
+    <div class="deepwrap"><div class="deepinner"><div class="deepdive">
+      <div class="level-bar">
+        <span class="ll">Reading level</span>
+        <div class="level-seg" role="tablist">
+          <button class="lv on" data-lv="eli5">ELI5</button>
+          <button class="lv" data-lv="student">Student</button>
+          <button class="lv" data-lv="research">Researcher</button>
+        </div>
+      </div>
+      <div class="level-pane on" data-pane="eli5">
+        <p>Instead of doing the same look-around at every step, the model now does it <span class="kw a">once</span> and then <span class="kw t">copies the answer</span> for the next three steps. Same picks, no extra peeking. Three out of four steps suddenly skip the work entirely.</p>
+        <p>Because the model was taught to work this way from the start (not bolted on at the end), it does not get worse — it actually gets a tiny bit better at long-context tasks while doing <span class="kw t">a lot less work</span>. Less peeking, same answer.</p>
+        <p>On a really long story this turns into a <span class="kw t">2.9× saving</span> on every token the model produces. That is the trick: notice the model was repeating itself, and stop repeating.</p>
+      </div>
+      <div class="level-pane" data-pane="student">
+        <p>IndexShare — published as the <span class="kw i">IndexCache</span> paper — turns the cross-layer redundancy into savings by splitting layers into two roles. A few <span class="kw a">Full layers</span> run their own indexer as before; the majority become <span class="kw t">Shared layers</span> that skip the indexer and inherit the top-k indices of the nearest Full layer above. In GLM-5.2 the rhythm is fixed at one-in-four: an indexer is computed at the first of every four layers and the next three reuse its selection, removing the indexer's dot-product and top-k from three of every four layers.</p>
+        <p>The paper offers two ways to decide which layers stay Full. A <span class="kw i">training-free</span> method greedily picks them by directly minimising language-modelling loss on a small calibration set, with no weight updates at all. A <span class="kw i">training-aware</span> method trains each surviving indexer with a distillation loss to match the averaged attention distribution of all the layers it now serves, so even a plain every-fourth-layer pattern can hold its accuracy. On a 30B DSA model this removed <span class="kw a">75% of indexer computation</span> with negligible quality loss, for up to 1.82× faster prefill and 1.48× faster decode.</p>
+        <p>GLM-5.2 is not bolting this on — it was <span class="kw t">trained with IndexShare from mid-training</span> at 128K sequence length before being extended to 1M. Z.ai reports a <span class="kw t">2.9× cut in per-token FLOPs</span> at 1M context, and because the indexers that remain are trained to serve their shared layers, GLM-5.2 scores slightly better on long-context benchmarks than GLM-5.1 rather than paying a quality tax.</p>
+      </div>
+      <div class="level-pane" data-pane="research">
+        <p>IndexCache partitions a stack of N DSA layers into a small set of <span class="kw a">F (Full) layers</span> that retain their indexers and a majority of <span class="kw t">S (Shared) layers</span> that drop their indexer and inherit the nearest preceding Full layer's top-k. This reduces the indexer term from O(NL²) to O(|F|·L²); with |F| = N/4 it eliminates 75% of indexer computation behind a single conditional branch and no change to the downstream sparse-attention kernel.</p>
+        <p>Two configurations are offered. <span class="kw i">Training-free IndexCache</span> uses greedy search to select |F| layers that minimise LM loss on a calibration set with no weight updates, exploiting the natural cross-layer index similarity. <span class="kw i">Training-aware IndexCache</span> trains each retained indexer with a multi-layer distillation objective against the averaged attention distribution of all layers it serves, which allows simple interleaved patterns (e.g. every fourth layer) to match full-indexer accuracy. On a 30B DSA model this yields up to 1.82× prefill and 1.48× decode speedup with negligible LM-loss degradation.</p>
+        <p>GLM-5.2 instantiates this as <span class="kw t">IndexShare</span> with a fixed F:S ratio of 1:3 (one indexer per four layers), <span class="kw t">trained from mid-training at 128K context</span> and then long-context-extended to 1M. The Z.ai release reports a 2.9× reduction in per-token FLOPs at 1M context with long-context-benchmark performance exceeding GLM-5.1, consistent with the paper's training-aware regime where retained indexers learn the averaged target of the layers they cover.</p>
+      </div>
+      <p class="src-tag">Sources: IndexCache (arXiv:2603.12201); Z.ai "GLM-5.2: Built for Long-Horizon Tasks" release blog.</p>
+    </div></div></div>
+  </div>
+</div>
+</section>
+
+<!-- ============ 04 MTP ============ -->
+<section id="mtp">
+<div class="wrap">
+  <div class="sec-head">
+    <span class="eyebrow">04 · The second engine</span>
+    <h2>A faster draft head that also stopped lying to itself.</h2>
+    <p>GLM-5.2's MTP head guesses several tokens ahead; the main model verifies them in parallel and keeps the matching run. Longer accepted run, faster decoding. Pick how many tokens to draft and run a step.</p>
+  </div>
+
+  <div class="panel">
+    <div class="sim-label"><span class="dot" style="background:var(--violet)"></span>Simulation · choose the draft length, then draft &amp; verify</div>
+    <div class="spec-wrap">
+      <div>
+        <div class="controls">
+          <div class="ctl"><span>Draft ahead</span>
+            <div class="seg" id="draftSeg">
+              <button data-n="3">3 tokens</button>
+              <button data-n="5" class="on">5 tokens</button>
+              <button data-n="7">7 tokens</button>
+            </div>
+          </div>
+          <button class="runbtn violet" id="specBtn">▶ Draft &amp; verify</button>
+        </div>
+        <div class="decode-box">
+          <div class="ctx">The orchestration layer routes each request to the&nbsp;<span id="decodeOut"></span></div>
+        </div>
+        <p style="color:var(--faint-s);font-size:12.5px;font-family:'IBM Plex Mono';margin-top:14px"><span style="color:var(--violet)">violet</span> = drafted · <span style="color:var(--green)">green</span> = accepted · <span style="color:var(--red)">red</span> = rejected · <span style="color:var(--teal-deep)">teal</span> = corrected by the target</p>
+      </div>
+      <div class="spec-side">
+        <div class="readout" style="position:static">
+          <h4>Acceptance length · this step</h4>
+          <div class="meter"><div class="top"><span>tokens kept</span><b id="accNow">—</b></div><div class="track"><i id="accBar" style="background:var(--violet);width:0%"></i></div></div>
+          <h4 style="margin-top:8px">What lifted it to 5.47 (+20%)</h4>
+          <div class="ablation">
+            <div class="abar"><span class="nm">Baseline</span><span class="tr"><i></i></span><span class="vl" data-to="83">4.56</span></div>
+            <div class="abar"><span class="nm">+ IndexShare·KVShare</span><span class="tr"><i></i></span><span class="vl" data-to="93">5.10</span></div>
+            <div class="abar"><span class="nm">+ Rejection sampling</span><span class="tr"><i></i></span><span class="vl" data-to="96.5">5.29</span></div>
+            <div class="abar best"><span class="nm">+ End-to-end TV loss</span><span class="tr"><i></i></span><span class="vl" data-to="100">5.47</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="callout teal" style="margin-top:22px">The quiet fix: in GLM-5.1 the draft head saw a <i>mixture</i> of real and self-generated history while drafting — a train/inference mismatch. Reusing the first step's KV cache (<b>KVShare</b>) means later draft steps attend only to the target model's real tokens, so the head proposes tokens the model will actually keep.</div>
+  </div>
+</div>
+
+
+
+<div class="wrap">
+  <div class="deepblock">
+    <button class="deeper" aria-expanded="false"><span class="dl">Go deeper</span><span class="chev">↓</span></button>
+    <div class="deepwrap"><div class="deepinner"><div class="deepdive">
+      <div class="level-bar">
+        <span class="ll">Reading level</span>
+        <div class="level-seg" role="tablist">
+          <button class="lv on" data-lv="eli5">ELI5</button>
+          <button class="lv" data-lv="student">Student</button>
+          <button class="lv" data-lv="research">Researcher</button>
+        </div>
+      </div>
+      <div class="level-pane on" data-pane="eli5">
+        <p>Normally the model writes one word at a time. To go faster, it has a <span class="kw v">helper</span> that scribbles a guess for the next few words, and the real model checks the whole guess in one go. Every word the real model agrees with is kept — so one careful step can land several words at once.</p>
+        <p>In the older version the helper sometimes peeked at its own scribbles when guessing the later words, which is a bit like cheating off your own homework — it confused itself. The fix is simple: only let the helper peek at the <span class="kw t">real model's</span> earlier words, not its own guesses.</p>
+        <p>After this tidy-up, the helper's guesses match more often. Accepted runs got <span class="kw v">about 20% longer</span>, which means writing finishes faster with no loss in quality.</p>
+      </div>
+      <div class="level-pane" data-pane="student">
+        <p>Speculative decoding accelerates generation by letting a cheap <span class="kw v">draft</span> head guess several upcoming tokens, which the full model then verifies in a single parallel pass; every guess that matches what the model would have produced is kept, so one expensive forward pass can emit several tokens. GLM-5.2's <span class="kw v">MTP (multi-token-prediction)</span> head is tuned for two things at once: keep the draft head cheap, and get more of its guesses accepted.</p>
+        <p>For the first, IndexShare is reused inside the MTP head — the indexer runs on the first draft step and later steps reuse its indices. For the second, GLM-5.2 repairs a subtle flaw from GLM-5.1: across multiple draft steps, later steps mixed real tokens from the target model with the head's own guesses, so a drafted position's <span class="kw a">KV cache</span> was a blend of target-computed and draft-computed entries — a gap between how the head was trained and how it actually runs. Reusing the first step's KV cache (<span class="kw t">KVShare</span>) makes each later step attend only to the target model's real tokens, closing that gap.</p>
+        <p>Two further additions push acceptance higher: rejection sampling during decoding and an end-to-end total-variation loss in training. Measured on coding tasks with seven draft steps, the combination raises the <span class="kw v">acceptance length</span> — the average tokens kept per step — from 4.56 to 5.47, a <span class="kw v">20% gain</span> that converts directly into faster output.</p>
+      </div>
+      <div class="level-pane" data-pane="research">
+        <p>GLM-5.2's MTP layer is optimised under two coupled objectives: (1) minimise the cost of the draft model, and (2) maximise the acceptance rate of speculative decoding. For (1), IndexShare is applied to the MTP layer itself — the indexer runs at step 1 and later draft steps reuse those top-k indices; parameters are also shared across MTP steps as in GLM-5.1.</p>
+        <p>For (2), GLM-5.2 corrects a training–inference discrepancy in the GLM-5.1 MTP. In multi-step MTP at inference, the KV cache for an intermediate hidden state h<sub>j</sub> (j > 1) is a mixture: kv<sub>1:i</sub> from the target model and kv<sub>i+1:j</sub> recomputed by the MTP layer over its own drafted tokens — distributionally different from training. With IndexShare, reusing the first step's top-k means later steps attend only to target-model-derived KV (<span class="kw t">KVShare</span>), eliminating the mismatch by construction. During training both KV cache and top-k indices of the first MTP step are reused for subsequent steps.</p>
+        <p>Two additional changes lift acceptance further: rejection sampling for speculative decoding, and an end-to-end total-variation loss on the draft distribution. Ablation on coding workloads with N_steps = 7 reports <span class="kw v">acceptance length</span> 4.56 (baseline) → 5.10 (+IndexShare+KVShare) → 5.29 (+rejection sampling) → <b>5.47</b> (+TV loss), a <span class="kw v">+20%</span> end-to-end gain.</p>
+      </div>
+      <p class="src-tag">Source: Z.ai "GLM-5.2: Built for Long-Horizon Tasks" release blog.</p>
+    </div></div></div>
+  </div>
+</div>
+</section>
+
+<!-- ============ 05 WHY ============ -->
+<section id="why">
+<div class="wrap">
+  <div class="sec-head">
+    <span class="eyebrow">05 · Why it lands</span>
+    <h2>Frontier-adjacent coding, MIT-licensed, at long context.</h2>
+    <p>Efficiency isn't the headline — it's what makes the headline affordable. Clearing both walls is what lets GLM-5.2 hold a usable 1M context across hours-long agent runs and still post numbers within reach of the closed frontier. Figures as reported by Z.ai at release.</p>
+  </div>
+  <div class="bench-grid">
+    <div class="bcard hi"><div class="bn">81.0</div><div class="bl">Terminal-Bench 2.1</div><div class="sub">up from 63.5 (GLM-5.1) · Opus 4.8 at 85.0</div></div>
+    <div class="bcard"><div class="bn">62.1</div><div class="bl">SWE-bench Pro</div><div class="sub">vs 58.4 for GLM-5.1</div></div>
+    <div class="bcard"><div class="bn">1M</div><div class="bl">context tokens</div><div class="sub">up from 200K, kept stable under load</div></div>
+    <div class="bcard"><div class="bn">744B</div><div class="bl">MoE params · ~40B active</div><div class="sub">open weights, MIT</div></div>
+  </div>
+  <div class="keytake">
+    <div class="kt"><h4>Wall one</h4><p>Sparse attention shrank the heavy step to O(Lk) — but left the indexer scoring all-against-all.</p></div>
+    <div class="kt"><h4>Wall two</h4><p>IndexShare runs that scorer once per four layers; the others inherit the picks for free.</p></div>
+    <div class="kt"><h4>The reuse</h4><p>The same share-and-inherit idea returns in the MTP head, drafting faster and truer for a 20% longer accepted run.</p></div>
+  </div>
+</div>
+
+
+
+<div class="wrap">
+  <div class="deepblock">
+    <button class="deeper" aria-expanded="false"><span class="dl">Go deeper</span><span class="chev">↓</span></button>
+    <div class="deepwrap"><div class="deepinner"><div class="deepdive">
+      <div class="level-bar">
+        <span class="ll">Reading level</span>
+        <div class="level-seg" role="tablist">
+          <button class="lv on" data-lv="eli5">ELI5</button>
+          <button class="lv" data-lv="student">Student</button>
+          <button class="lv" data-lv="research">Researcher</button>
+        </div>
+      </div>
+      <div class="level-pane on" data-pane="eli5">
+        <p>Less work per word means the model can read a <span class="kw t">very long story</span> — about a million words at once — without falling over. That is what lets it work on big coding projects that take hours, instead of just answering quick questions.</p>
+        <p>On the standard coding tests it scores much higher than the older version and gets close to the best closed-source models from big labs. And anyone can download it — the weights are public, and the licence lets you use it however you want.</p>
+        <p>The big idea behind the whole release is the same one we saw twice: <span class="kw t">do the expensive thing once, then share the answer</span>. That, plus careful engineering on the serving side, is what makes a million-word context something you can actually afford to run.</p>
+      </div>
+      <div class="level-pane" data-pane="student">
+        <p>The efficiency work is the enabler, not the headline. With both quadratic walls down, GLM-5.2 sustains a <span class="kw t">usable 1M-token context</span> — up from 200K in GLM-5.1 — across long agent runs without the indexer cost blowing up, and Z.ai reports the throughput advantage actually widens as context grows, which is exactly where multi-hour coding agents operate.</p>
+        <p>On capability, GLM-5.2 is a <span class="kw i">744B-parameter mixture-of-experts</span> model with about 40B parameters active per token, released open-weight under an MIT licence. Its coding gains over GLM-5.1 are large — for instance 81.0 vs 63.5 on Terminal-Bench 2.1 and 62.1 vs 58.4 on SWE-bench Pro — landing within a few points of closed frontier models such as Claude Opus 4.8 (85.0 on Terminal-Bench 2.1), while remaining the strongest open model in its class.</p>
+        <p>The same share-and-reuse principle runs through the entire release — <span class="kw a">indexer</span> reuse across attention layers, <span class="kw t">index and KV</span> reuse across MTP steps — paired with serving-side engineering like finer-grained KV-cache management and FP8 caches, so the longer context is something you can actually afford to run. All figures here are as reported by Z.ai at release.</p>
+      </div>
+      <div class="level-pane" data-pane="research">
+        <p>Efficiency is the enabling layer of the GLM-5.2 release rather than its headline. Removing the quadratic indexer term via IndexShare, combined with serving-side work — finer-grained KV-cache memory management on top of LayerSplit, long-context kernel optimisation co-designed with the cache-transfer pipeline, and CPU-side scheduling improvements — yields a stable 1M-token context (up from 200K in GLM-5.1) whose throughput advantage <i>increases</i> with sequence length, the regime that defines long-horizon agentic workloads.</p>
+        <p>GLM-5.2 is a <span class="kw i">744B-parameter MoE</span> with ≈40B active parameters per token, MIT-licensed open weights, available across transformers/vLLM/SGLang/xLLM/ktransformers. Coding gains over GLM-5.1 are substantial: 81.0 vs 63.5 on Terminal-Bench 2.1 (within 4 points of Claude Opus 4.8 at 85.0), 62.1 vs 58.4 on SWE-bench Pro, and large jumps on long-horizon benchmarks such as FrontierSWE (74.4 vs 30.5) and SWE-Marathon (13.0 vs 1.0). At release it is the strongest open-source model on each.</p>
+        <p>The architectural story is consistency of principle. Cross-layer index reuse in the attention stack (IndexShare) and cross-step index + KV reuse in the MTP head (IndexShare + KVShare) are instances of the same redundancy-aware design: identify components whose outputs are highly correlated across an axis (layer or step), retain a small number that actually compute, and have the rest inherit. Paired with FP8 caches and OPD post-training in the slime framework, this is what makes a 1M-token agentic model both capable and economically serveable — figures as reported by Z.ai at release.</p>
+      </div>
+      <p class="src-tag">Source: Z.ai "GLM-5.2: Built for Long-Horizon Tasks" release blog; benchmark table & infrastructure notes.</p>
+    </div></div></div>
+  </div>
+</div>
+</section>
+
+<footer>
+<div class="wrap">
+  <span class="eyebrow">Sources &amp; honest footnotes</span>
+  <div class="src" style="margin-top:16px">
+    <a href="https://huggingface.co/blog/zai-org/glm-52-blog" target="_blank" rel="noopener">Z.ai — “GLM-5.2: Built for Long-Horizon Tasks” (official release blog)</a>
+    <a href="https://arxiv.org/abs/2603.12201" target="_blank" rel="noopener">Bai et al. — “IndexCache: Accelerating Sparse Attention via Cross-Layer Index Reuse,” arXiv:2603.12201</a>
+    <a href="https://arxiv.org/abs/2512.02556" target="_blank" rel="noopener">DeepSeek-AI — DeepSeek-V3.2 technical report (origin of DSA &amp; the lightning indexer)</a>
+    <a href="https://huggingface.co/zai-org/GLM-5.2" target="_blank" rel="noopener">zai-org/GLM-5.2 — model card &amp; weights</a>
+  </div>
+  <div class="note"><b>Naming, for accuracy:</b> the published paper is titled <b>IndexCache</b> (submitted 12 Mar 2026). <b>IndexShare</b> is the name Z.ai gives the version shipped inside <b>GLM-5.2</b>, released 17 Jun 2026 — same core idea, trained into the production model. The paper measures a 30B model (≈75% indexer compute removed, up to 1.82× prefill / 1.48× decode speedup); the 2.9× per-token-FLOP figure is GLM-5.2's own at 1M context. The simulators use illustrative, deterministic scores to convey the mechanism, not real model activations.</div>
+  <div class="byline">Built as an explainer · figures paraphrased from public sources, not endorsements · share freely.</div>
+</div>
+</footer>
+
+<script>
+(function(){
+  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const SENTENCES = {
+    agent:["the","orchestrator","routes","each","task","to","the","right","agent"],
+    tea:["she","poured","the","tea","before","the","guests","arrived"],
+    ctx:["the","model","reads","a","million","tokens","of","context"]
+  };
+  const SENT_LABELS = {agent:"the orchestrator routes each task…", tea:"she poured the tea before…", ctx:"the model reads a million tokens…"};
+  function fillSelect(sel){ Object.keys(SENTENCES).forEach(k=>{const o=document.createElement('option');o.value=k;o.textContent=SENT_LABELS[k];sel.appendChild(o);}); }
+
+  // deterministic illustrative relevance score
+  function relevance(qWord,kWord,dist){
+    const s=qWord+"|"+kWord; let h=0; for(let i=0;i<s.length;i++) h=(h*31+s.charCodeAt(i))%997;
+    const recency=Math.max(0,18-dist); // nearer tokens get a nudge
+    return 12 + (h%60) + recency;      // 12..90ish
+  }
+
+  /* ---------- HERO stack ---------- */
+  const heroStack=document.getElementById('heroStack'); const HN=12;
+  for(let i=0;i<HN;i++){const r=document.createElement('div');r.className='hrow '+(i%4===0?'full':'share');
+    r.innerHTML=`<div class="idx">${(i+1).toString().padStart(2,'0')}</div><div class="bar"><div class="fill"></div></div><div class="tag">${i%4===0?'INDEX':'reuse'}</div>`;heroStack.appendChild(r);}
+  if(!reduce){const rows=[...heroStack.children];let p=0;setInterval(()=>{rows.forEach((r,i)=>r.style.transform=(i===p)?'translateX(4px)':'translateX(0)');document.getElementById('heroTick').textContent=(p%4===0)?`layer ${p+1} · computing`:`layer ${p+1} · reusing`;p=(p+1)%HN;},420);}
+
+  /* ---------- 00 DENSE sim ---------- */
+  const denseSent=document.getElementById('denseSent'), denseRow=document.getElementById('denseRow'), denseGrid=document.getElementById('denseGrid');
+  fillSelect(denseSent); denseSent.value='agent';
+  let denseQ;
+  function renderDense(){
+    const toks=SENTENCES[denseSent.value]; if(denseQ==null||denseQ>=toks.length) denseQ=toks.length-1;
+    denseRow.innerHTML='';
+    toks.forEach((t,i)=>{
+      const u=document.createElement('div'); u.className='tokunit';
+      if(i===denseQ) u.classList.add('query'); else if(i<denseQ) u.classList.add('attend'); else u.classList.add('future');
+      u.innerHTML=`<button class="tokchip">${t}</button>`;
+      u.querySelector('button').addEventListener('click',()=>{denseQ=i;renderDense();});
+      denseRow.appendChild(u);
+    });
+    const L=toks.length, thisTok=denseQ+1, total=L*(L+1)/2;
+    document.getElementById('denseQ').textContent=thisTok+' read'+(thisTok>1?'s':'');
+    document.getElementById('denseTotal').textContent=total+' ≈ L²/2';
+    // mini causal grid LxL, fill j<=i
+    denseGrid.style.gridTemplateColumns=`repeat(${L},14px)`; denseGrid.innerHTML='';
+    for(let i=0;i<L;i++)for(let j=0;j<L;j++){const c=document.createElement('div');c.className='gcell'+(j<=i?' dense':' masked');denseGrid.appendChild(c);}
+  }
+  denseSent.addEventListener('change',()=>{denseQ=null;renderDense();}); renderDense();
+
+  /* ---------- 01 SPARSE sim ---------- */
+  const sparseSent=document.getElementById('sparseSent'), sparseRow=document.getElementById('sparseRow');
+  fillSelect(sparseSent); sparseSent.value='agent';
+  let kVal=3, sparseQ, sparseBusy=false;
+  document.querySelectorAll('#kSeg button').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('#kSeg button').forEach(x=>x.classList.remove('on'));b.classList.add('on');kVal=+b.dataset.k;resetSparse();}));
+  function resetSparse(){
+    const toks=SENTENCES[sparseSent.value]; if(sparseQ==null||sparseQ>=toks.length) sparseQ=toks.length-1;
+    sparseRow.innerHTML='';
+    toks.forEach((t,i)=>{
+      const u=document.createElement('div');u.className='tokunit';
+      if(i===sparseQ)u.classList.add('query'); else if(i>sparseQ)u.classList.add('future');
+      u.innerHTML=`<button class="tokchip">${t}</button><div class="scorebar"><i></i></div>`;
+      u.querySelector('button').addEventListener('click',()=>{if(!sparseBusy){sparseQ=i;resetSparse();}});
+      sparseRow.appendChild(u);
+    });
+    document.getElementById('sparseAttn').textContent='—';
+    document.getElementById('sparseIdx').textContent='—';
+    document.getElementById('sparseSaved').textContent='—';
+  }
+  function runSparse(){
+    if(sparseBusy) return; sparseBusy=true;
+    const toks=SENTENCES[sparseSent.value]; const qWord=toks[sparseQ];
+    const cand=[]; for(let i=0;i<sparseQ;i++) cand.push({i,score:relevance(qWord,toks[i],sparseQ-i)});
+    const maxS=Math.max(1,...cand.map(c=>c.score));
+    const k=Math.min(kVal,cand.length);
+    const topIdx=new Set([...cand].sort((a,b)=>b.score-a.score).slice(0,k).map(c=>c.i));
+    const units=[...sparseRow.children];
+    const finish=()=>{
+      cand.forEach(c=>{const u=units[c.i];u.classList.remove('scoring');u.classList.toggle('selected',topIdx.has(c.i));});
+      document.getElementById('sparseAttn').textContent=k+' read'+(k>1?'s':'');
+      document.getElementById('sparseIdx').textContent=sparseQ+' scored';
+      const saved=sparseQ-k; document.getElementById('sparseSaved').textContent=(saved>0?'−'+saved:'0')+' reads';
+      sparseBusy=false;
+    };
+    if(reduce){ cand.forEach(c=>{units[c.i].querySelector('.scorebar').classList.add('show');units[c.i].querySelector('.scorebar i').style.height=Math.round(c.score/maxS*100)+'%';}); finish(); return; }
+    // animate scoring left→right, then select
+    let j=0;
+    const scan=()=>{
+      if(j<cand.length){
+        const c=cand[j],u=units[c.i];u.classList.add('scoring');
+        const sb=u.querySelector('.scorebar');sb.classList.add('show');sb.querySelector('i').style.height=Math.round(c.score/maxS*100)+'%';
+        j++; setTimeout(scan,150);
+      } else { setTimeout(finish,260); }
+    };
+    scan();
+  }
+  document.getElementById('sparseRun').addEventListener('click',runSparse);
+  sparseSent.addEventListener('change',()=>{sparseQ=null;resetSparse();}); resetSparse();
+
+  /* ---------- 02 context slider ---------- */
+  const ctx=document.getElementById('ctx');
+  const fmt=v=> v>=1e6?(v/1e6).toFixed(v<1e7?2:0).replace(/\.00$/,'')+'M':v>=1e3?Math.round(v/1e3)+'K':v;
+  function ctxTokens(s){const lo=Math.log10(4000),hi=Math.log10(1e6);return Math.round(Math.pow(10,lo+(hi-lo)*(s/100)));}
+  function updCtx(){
+    const L=ctxTokens(+ctx.value),L2=L*L,ref=1e6*1e6,std=L2/ref,share=std/4,pct=x=>Math.max(2,Math.min(100,x*100));
+    document.getElementById('ctxVal').textContent=fmt(L);
+    document.getElementById('costStd').textContent='≈ '+(std*100).toFixed(std<0.01?2:1)+' u';
+    document.getElementById('costShare').textContent='≈ '+(share*100).toFixed(share<0.01?2:1)+' u';
+    document.getElementById('trackStd').style.width=pct(std)+'%';
+    document.getElementById('trackShare').style.width=pct(share)+'%';
+  }
+  ctx.addEventListener('input',updCtx); updCtx();
+
+  /* ---------- 03 IndexShare lab ---------- */
+  const LAB_N=12,CELLS=16,labStack=document.getElementById('labStack');
+  let win=1,running=false;
+  function basePattern(seed){const s=new Set();let x=seed*9301%50;for(let i=0;i<5;i++){s.add((x*7+i*3)%CELLS);x=(x*31+7)%97;}return s;}
+  const labRows=[];
+  for(let i=0;i<LAB_N;i++){const row=document.createElement('div');row.className='lrow';
+    row.innerHTML=`<div class="ln">layer ${(i+1).toString().padStart(2,'0')}</div><div class="ind"></div><div class="strip">${Array.from({length:CELLS},()=>'<span class="c"></span>').join('')}</div>`;
+    labStack.appendChild(row);labRows.push(row);}
+  function paintMode(){
+    labRows.forEach((row,i)=>{
+      row.classList.remove('fire','reuse','active');
+      const ind=row.querySelector('.ind'), isFull=(i%win===0), leader=i-(i%win);
+      const patt=basePattern((isFull?i:leader)+1);
+      row.querySelectorAll('.strip .c').forEach((c,ci)=>c.classList.toggle('on',patt.has(ci)));
+      if(isFull){row.classList.add('fire');ind.textContent='IDX';} else {row.classList.add('reuse');ind.textContent='↑re';}
+    });
+    let runs=0; for(let i=0;i<LAB_N;i++) if(i%win===0) runs++;
+    const flops=Math.round(runs/LAB_N*100), teal=(win>1);
+    document.getElementById('mRuns').textContent=runs;
+    document.getElementById('mRunsBar').style.width=(runs/LAB_N*100)+'%';
+    document.getElementById('mRunsBar').style.background=teal?'var(--teal)':'var(--amber)';
+    document.getElementById('mFlops').textContent=flops+'%';
+    document.getElementById('mFlopsBar').style.width=flops+'%';
+    document.getElementById('mFlopsBar').style.background=teal?'var(--teal)':'var(--amber)';
+    const d=LAB_N/runs;
+    document.getElementById('mDelta').textContent=d.toFixed(d%1?1:0)+'×';
+    document.getElementById('mDelta').style.color=teal?'var(--teal)':'var(--muted)';
+    document.getElementById('mDeltaL').textContent=teal?'fewer indexer runs vs standard':'baseline · every layer indexes';
+  }
+  document.querySelectorAll('#winSeg button').forEach(b=>b.addEventListener('click',()=>{if(running)return;document.querySelectorAll('#winSeg button').forEach(x=>x.classList.remove('on'));b.classList.add('on');win=+b.dataset.w;paintMode();}));
+  document.getElementById('runPass').addEventListener('click',()=>{
+    if(running)return;running=true;labRows.forEach(r=>r.classList.remove('active'));
+    if(reduce){labRows.forEach(r=>r.classList.add('active'));running=false;return;}
+    let i=0;const step=()=>{if(i>0)labRows[i-1].classList.remove('active');
+      if(i>=LAB_N){running=false;labRows.forEach(r=>r.classList.add('active'));return;}
+      const row=labRows[i];row.classList.add('active');
+      if(row.classList.contains('fire')){const ind=row.querySelector('.ind');ind.classList.add('run');setTimeout(()=>ind.classList.remove('run'),500);}
+      i++;setTimeout(step,180);};step();
+  });
+  paintMode();
+
+  /* ---------- 04 MTP sim ---------- */
+  const out=document.getElementById('decodeOut');
+  let draftN=5;
+  // pool of plausible continuations; acceptance scripted per N to keep it deterministic + responsive to input
+  const POOL=['right','agent','based','on','intent','and','current','load','then','streams','results'];
+  const SCRIPT={3:{acc:3,fix:null},5:{acc:4,fix:'and'},7:{acc:5,fix:'current'}};
+  document.querySelectorAll('#draftSeg button').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('#draftSeg button').forEach(x=>x.classList.remove('on'));b.classList.add('on');draftN=+b.dataset.n;out.innerHTML='';document.getElementById('accNow').textContent='—';document.getElementById('accBar').style.width='0%';}));
+  function runSpec(){
+    const draft=POOL.slice(0,draftN), s=SCRIPT[draftN], acc=Math.min(s.acc,draftN);
+    out.innerHTML=''; draft.forEach(t=>{const e=document.createElement('span');e.className='tok draft';e.textContent=t;out.appendChild(e);});
+    document.getElementById('accNow').textContent='…'; document.getElementById('accBar').style.width='0%';
+    const toks=[...out.children];
+    const settle=()=>{
+      for(let j=acc;j<toks.length;j++) toks[j].className='tok rej';
+      if(s.fix&&toks[acc]){const f=document.createElement('span');f.className='tok fix';f.textContent=s.fix;toks[acc].replaceWith(f);}
+      document.getElementById('accNow').textContent=acc+' tok';
+      document.getElementById('accBar').style.width=Math.min(100,acc/7*100)+'%';
+    };
+    if(reduce){for(let j=0;j<acc;j++)toks[j].className='tok acc';settle();return;}
+    let i=0;const v=()=>{if(i<acc){toks[i].className='tok acc';i++;setTimeout(v,150);}else settle();};setTimeout(v,240);
+  }
+  document.getElementById('specBtn').addEventListener('click',runSpec);
+
+  /* ablation bars on scroll */
+  const abars=[...document.querySelectorAll('.abar')];
+  if(abars.length){const io=new IntersectionObserver(es=>{es.forEach(e=>{if(e.isIntersecting){abars.forEach((b,k)=>setTimeout(()=>{b.querySelector('.tr i').style.width=b.querySelector('.vl').dataset.to+'%';},k*140));io.disconnect();}});},{threshold:.4});io.observe(abars[0]);}
+  /* ---------- deep-dive expanders ---------- */
+  document.querySelectorAll('.deeper').forEach(btn=>{
+    btn.addEventListener('click',()=>{
+      const wrap=btn.nextElementSibling;
+      const open=wrap.classList.toggle('open');
+      btn.setAttribute('aria-expanded',open?'true':'false');
+      const lbl=btn.querySelector('.dl'); if(lbl) lbl.textContent=open?'Show less':'Go deeper';
+    });
+  });
+
+  /* ---------- reading-level switcher (per deep-dive) ---------- */
+  document.querySelectorAll('.deepdive').forEach(dive=>{
+    const tabs=dive.querySelectorAll('.level-seg button');
+    const panes=dive.querySelectorAll('.level-pane');
+    tabs.forEach(tab=>{
+      tab.addEventListener('click',()=>{
+        const lv=tab.dataset.lv;
+        tabs.forEach(t=>t.classList.toggle('on',t===tab));
+        panes.forEach(p=>p.classList.toggle('on',p.dataset.pane===lv));
+      });
+    });
+  });
+
+  /* ---------- COVER · attention-network background ---------- */
+  (function(){
+    const cv=document.getElementById('netbg'); if(!cv) return;
+    const ctxc=cv.getContext('2d'); const cover=document.querySelector('.cover');
+    let W=0,H=0,dpr=Math.min(2,window.devicePixelRatio||1),nodes=[],raf=null,visible=true;
+    const css=getComputedStyle(document.documentElement);
+    const INK=(css.getPropertyValue('--ink')||'#2C2823').trim();
+    const AMBER=(css.getPropertyValue('--amber')||'#BD6A0E').trim();
+    const TEAL=(css.getPropertyValue('--teal')||'#0C8A78').trim();
+    const VIOLET=(css.getPropertyValue('--violet')||'#6A4FCB').trim();
+    const ACCENTS=[AMBER,TEAL,VIOLET];
+    function hex(h){h=h.replace('#','');return [parseInt(h.slice(0,2),16),parseInt(h.slice(2,4),16),parseInt(h.slice(4,6),16)];}
+    const inkR=hex(INK);
+    function size(){
+      const r=cover.getBoundingClientRect(); W=r.width; H=r.height;
+      cv.width=W*dpr; cv.height=H*dpr; cv.style.width=W+'px'; cv.style.height=H+'px';
+      ctxc.setTransform(dpr,0,0,dpr,0,0);
+    }
+    function build(){
+      const n=W<760?34:Math.min(64,Math.round(W*H/26000));
+      nodes=Array.from({length:n},()=>{
+        const accent=Math.random()<0.22;
+        return {x:Math.random()*W,y:Math.random()*H,vx:(Math.random()-.5)*0.16,vy:(Math.random()-.5)*0.16,
+                r:accent?2.6+Math.random()*1.4:1.6+Math.random()*1.2,
+                col:accent?ACCENTS[(Math.random()*ACCENTS.length)|0]:INK, accent};
+      });
+    }
+    const LINK=140; let pulse=null,lastPulse=0;
+    function newPulse(t){
+      if(nodes.length<6) return;
+      const q=nodes[(Math.random()*nodes.length)|0];
+      const others=nodes.filter(n=>n!==q).map(n=>({n,d:Math.hypot(n.x-q.x,n.y-q.y)})).sort((a,b)=>a.d-b.d).slice(0,4);
+      pulse={q,sel:others.map(o=>o.n),t0:t,life:1700};
+    }
+    function frame(t){
+      if(!visible){raf=requestAnimationFrame(frame);return;}
+      ctxc.clearRect(0,0,W,H);
+      for(const n of nodes){ n.x+=n.vx; n.y+=n.vy;
+        if(n.x<0||n.x>W)n.vx*=-1; if(n.y<0||n.y>H)n.vy*=-1;
+        n.x=Math.max(0,Math.min(W,n.x)); n.y=Math.max(0,Math.min(H,n.y)); }
+      // ambient proximity edges
+      for(let i=0;i<nodes.length;i++)for(let j=i+1;j<nodes.length;j++){
+        const a=nodes[i],b=nodes[j],d=Math.hypot(a.x-b.x,a.y-b.y);
+        if(d<LINK){ const al=(1-d/LINK)*0.13;
+          ctxc.strokeStyle=`rgba(${inkR[0]},${inkR[1]},${inkR[2]},${al})`; ctxc.lineWidth=1;
+          ctxc.beginPath();ctxc.moveTo(a.x,a.y);ctxc.lineTo(b.x,b.y);ctxc.stroke(); }
+      }
+      // indexer pulse: query lights its top-k in amber→teal
+      if(!pulse || t-pulse.t0>pulse.life){ if(t-lastPulse>1400){ newPulse(t); lastPulse=t; } }
+      if(pulse){ const p=Math.min(1,(t-pulse.t0)/pulse.life); const fade=Math.sin(p*Math.PI); // ease in-out
+        pulse.sel.forEach((s,k)=>{ const col=hex(k%2?TEAL:AMBER);
+          ctxc.strokeStyle=`rgba(${col[0]},${col[1]},${col[2]},${fade*0.55})`; ctxc.lineWidth=1.4;
+          ctxc.beginPath();ctxc.moveTo(pulse.q.x,pulse.q.y);ctxc.lineTo(s.x,s.y);ctxc.stroke();
+          ctxc.beginPath();ctxc.arc(s.x,s.y,3.4,0,7);ctxc.fillStyle=`rgba(${col[0]},${col[1]},${col[2]},${fade*0.8})`;ctxc.fill();
+        });
+        ctxc.beginPath();ctxc.arc(pulse.q.x,pulse.q.y,4.5,0,7);
+        ctxc.fillStyle=`rgba(${inkR[0]},${inkR[1]},${inkR[2]},${0.5+fade*0.4})`;ctxc.fill();
+      }
+      // nodes
+      for(const n of nodes){ const c=n.col===INK?inkR:hex(n.col);
+        ctxc.beginPath();ctxc.arc(n.x,n.y,n.r,0,7);
+        ctxc.fillStyle=`rgba(${c[0]},${c[1]},${c[2]},${n.accent?0.55:0.34})`;ctxc.fill(); }
+      raf=requestAnimationFrame(frame);
+    }
+    function staticFrame(){ // reduced-motion: draw one calm frame
+      ctxc.clearRect(0,0,W,H);
+      for(let i=0;i<nodes.length;i++)for(let j=i+1;j<nodes.length;j++){
+        const a=nodes[i],b=nodes[j],d=Math.hypot(a.x-b.x,a.y-b.y);
+        if(d<LINK){const al=(1-d/LINK)*0.12;ctxc.strokeStyle=`rgba(${inkR[0]},${inkR[1]},${inkR[2]},${al})`;ctxc.beginPath();ctxc.moveTo(a.x,a.y);ctxc.lineTo(b.x,b.y);ctxc.stroke();}}
+      for(const n of nodes){const c=n.col===INK?inkR:hex(n.col);ctxc.beginPath();ctxc.arc(n.x,n.y,n.r,0,7);ctxc.fillStyle=`rgba(${c[0]},${c[1]},${c[2]},${n.accent?0.5:0.3})`;ctxc.fill();}
+    }
+    function start(){ size(); build(); if(reduce){staticFrame();} else { cancelAnimationFrame(raf); raf=requestAnimationFrame(frame);} }
+    let rz; window.addEventListener('resize',()=>{clearTimeout(rz);rz=setTimeout(start,180);});
+    if('IntersectionObserver' in window){ new IntersectionObserver(es=>{visible=es[0].isIntersecting;},{threshold:0}).observe(cover); }
+    start();
+  })();
+
+})();
+</script>
+</body>
+</html>
